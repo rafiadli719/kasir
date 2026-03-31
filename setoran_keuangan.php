@@ -63,6 +63,146 @@ function isClosingTransaction($kode_transaksi) {
     return strpos($kode_transaksi, 'CLOSING') !== false || strpos($kode_transaksi, 'CLO') !== false;
 }
 
+// Helper: build safe regex patterns for closing date text (avoid TGL 2 matching TGL 29)
+function buildClosingRegexPatterns(DateTime $tanggal) {
+    $day = (int)$tanggal->format('j');
+    $mon = strtoupper($tanggal->format('M'));
+    $year = $tanggal->format('Y');
+    $regex_date = '(^|[^0-9])0?' . $day . '[[:space:]]+' . $mon . '([[:space:]]+' . $year . ')?([^0-9]|$)';
+    $regex_tgl = '(^|[^0-9])TGL[[:space:]]*0?' . $day . '([^0-9]|$)';
+    return [$regex_date, $regex_tgl];
+}
+
+// Helper: normalize very small floating differences to zero (Rupiah precision)
+function normalizeSelisih($nilai) {
+    $num = (float)$nilai;
+    return (abs($num) < 0.5) ? 0.0 : $num;
+}
+
+function sumClosingBorrowedByDirectLink($pdo, $kode_transaksi) {
+    static $cache = [];
+
+    $kode_transaksi = trim((string)$kode_transaksi);
+    if ($kode_transaksi === '') {
+        return 0.0;
+    }
+
+    if (isset($cache[$kode_transaksi])) {
+        return $cache[$kode_transaksi];
+    }
+
+    $stmt = $pdo->prepare("SELECT COALESCE(SUM(jumlah), 0)
+                           FROM pemasukan_kasir
+                           WHERE kode_akun = 'DRCLSG'
+                             AND TRIM(nomor_transaksi_closing) = TRIM(?)");
+    $stmt->execute([$kode_transaksi]);
+
+    return $cache[$kode_transaksi] = (float)$stmt->fetchColumn();
+}
+
+function sumClosingBorrowedByDateFallback($pdo, $kode_cabang, $tanggal_transaksi, $kode_setoran = null, $window_days = 14) {
+    static $cache = [];
+
+    $cache_key = implode('|', [
+        trim((string)$kode_cabang),
+        trim((string)$tanggal_transaksi),
+        trim((string)$kode_setoran),
+        (int)$window_days
+    ]);
+
+    if (isset($cache[$cache_key])) {
+        return $cache[$cache_key];
+    }
+
+    if (empty($kode_cabang) || empty($tanggal_transaksi)) {
+        return $cache[$cache_key] = 0.0;
+    }
+
+    try {
+        $tanggal_obj = $tanggal_transaksi instanceof DateTimeInterface
+            ? new DateTime($tanggal_transaksi->format('Y-m-d'))
+            : new DateTime((string)$tanggal_transaksi);
+
+        [$regex_date, $regex_tgl] = buildClosingRegexPatterns($tanggal_obj);
+        $tanggal_awal = $tanggal_obj->format('Y-m-d');
+        $tanggal_akhir_obj = clone $tanggal_obj;
+        $tanggal_akhir_obj->modify('+' . max(0, (int)$window_days) . ' days');
+        $tanggal_akhir = $tanggal_akhir_obj->format('Y-m-d');
+
+        $sql = "SELECT COALESCE(SUM(pk.jumlah), 0)
+                FROM pemasukan_kasir pk
+                JOIN kasir_transactions ktp ON ktp.kode_transaksi = pk.kode_transaksi
+                WHERE pk.kode_akun = 'DRCLSG'
+                  AND (pk.nomor_transaksi_closing IS NULL OR pk.nomor_transaksi_closing = '')
+                  AND ktp.kode_cabang = ?
+                  AND UPPER(pk.keterangan_transaksi) LIKE '%CLOSING%'
+                  AND (
+                       UPPER(pk.keterangan_transaksi) REGEXP ?
+                       OR UPPER(pk.keterangan_transaksi) REGEXP ?
+                  )
+                  AND pk.tanggal BETWEEN ? AND ?";
+
+        $params = [$kode_cabang, $regex_date, $regex_tgl, $tanggal_awal, $tanggal_akhir];
+
+        if (!empty($kode_setoran)) {
+            $sql .= " AND ktp.kode_setoran = ?";
+            $params[] = $kode_setoran;
+        }
+
+        $stmt = $pdo->prepare($sql);
+        $stmt->execute($params);
+
+        return $cache[$cache_key] = (float)$stmt->fetchColumn();
+    } catch (Exception $e) {
+        error_log("Closing fallback calculation error: " . $e->getMessage());
+        return $cache[$cache_key] = 0.0;
+    }
+}
+
+function getClosingBorrowedAmount($pdo, $kode_transaksi, $kode_setoran, $kode_cabang, $tanggal_transaksi) {
+    static $cache = [];
+
+    $cache_key = implode('|', [
+        trim((string)$kode_transaksi),
+        trim((string)$kode_setoran),
+        trim((string)$kode_cabang),
+        trim((string)$tanggal_transaksi)
+    ]);
+
+    if (isset($cache[$cache_key])) {
+        return $cache[$cache_key];
+    }
+
+    $direct_borrowed = sumClosingBorrowedByDirectLink($pdo, $kode_transaksi);
+    $same_setoran_borrowed = sumClosingBorrowedByDateFallback($pdo, $kode_cabang, $tanggal_transaksi, $kode_setoran, 14);
+
+    $has_closing_context = isClosingTransaction($kode_transaksi)
+        || $direct_borrowed > 0
+        || $same_setoran_borrowed > 0;
+
+    if (!$has_closing_context) {
+        return $cache[$cache_key] = 0.0;
+    }
+
+    if ($direct_borrowed > 0) {
+        return $cache[$cache_key] = $direct_borrowed;
+    }
+
+    if ($same_setoran_borrowed > 0) {
+        return $cache[$cache_key] = $same_setoran_borrowed;
+    }
+
+    if (isClosingTransaction($kode_transaksi)) {
+        return $cache[$cache_key] = sumClosingBorrowedByDateFallback($pdo, $kode_cabang, $tanggal_transaksi, null, 14);
+    }
+
+    return $cache[$cache_key] = 0.0;
+}
+
+function calculateExpectedPhysicalAmount($setoran_real, $borrowed_amount = 0) {
+    return max(0, (float)$setoran_real - max(0, (float)$borrowed_amount));
+}
+
 // PERBAIKAN: Enhanced function to get closing transaction details dengan kalkulasi gabungan yang benar
 function getClosingTransactionDetails($pdo, $kode_setoran) {
     $sql = "SELECT 
@@ -230,11 +370,11 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['validasi_individual'])
     if (!is_numeric($jumlah_diterima) || $jumlah_diterima < 0) {
         $error = "Jumlah diterima tidak valid.";
     } else {
-        // Check if this is a closing transaction
-        $is_closing = isClosingTransaction($transaksi_id);
+        // Closing context will be recalculated from direct link/fallback after data is loaded
+        $is_closing = false;
         
         // PERBAIKAN: Enhanced query untuk mendapatkan informasi closing lengkap
-        $sql_transaksi = "SELECT kt.setoran_real, kt.kode_setoran,
+        $sql_transaksi = "SELECT kt.setoran_real, kt.kode_setoran, kt.tanggal_transaksi, kt.kode_cabang,
                                  -- Informasi closing jika ada
                                  pk.jumlah as jumlah_pemasukan_closing,
                                  pk.keterangan_transaksi as keterangan_closing,
@@ -256,21 +396,33 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['validasi_individual'])
         $data_transaksi = $stmt->fetch(PDO::FETCH_ASSOC);
 
         if ($data_transaksi) {
+            $borrowed_amount = getClosingBorrowedAmount(
+                $pdo,
+                $transaksi_id,
+                $data_transaksi['kode_setoran'] ?? '',
+                $data_transaksi['kode_cabang'] ?? '',
+                $data_transaksi['tanggal_transaksi'] ?? ''
+            );
+            $data_transaksi['total_closing_borrowed'] = $borrowed_amount;
+            $is_closing = isClosingTransaction($transaksi_id) || $borrowed_amount > 0;
+
             // PERBAIKAN: Kalkulasi selisih dengan mempertimbangkan gabungan closing
             $setoran_real = $data_transaksi['setoran_real'];
+            $borrowed_amount = max(0, (float)$data_transaksi['total_closing_borrowed']);
             
             // Jika ini transaksi closing yang meminjam/dipinjam, sesuaikan kalkulasi
-            if ($data_transaksi['total_closing_borrowed'] > 0) {
+            if ($is_closing && $borrowed_amount > 0) {
                 // Untuk transaksi yang ada peminjamannya, sistem seharusnya menghitung:
                 // Setoran Real - Jumlah yang dipinjam = Setoran yang seharusnya diterima fisik
-                $expected_physical = $setoran_real - $data_transaksi['total_closing_borrowed'];
+                $expected_physical = calculateExpectedPhysicalAmount($setoran_real, $borrowed_amount);
                 $selisih = $jumlah_diterima - $expected_physical;
                 
                 // Log untuk debugging
-                error_log("Closing Transaction Validation: $transaksi_id - Setoran Real: $setoran_real, Borrowed: {$data_transaksi['total_closing_borrowed']}, Expected: $expected_physical, Received: $jumlah_diterima, Selisih: $selisih");
+                error_log("Closing Transaction Validation: $transaksi_id - Setoran Real: $setoran_real, Borrowed: $borrowed_amount, Expected: $expected_physical, Received: $jumlah_diterima, Selisih: $selisih");
             } else {
                 $selisih = $jumlah_diterima - $setoran_real;
             }
+            $selisih = normalizeSelisih($selisih);
             
             $kode_setoran = $data_transaksi['kode_setoran'];
 
@@ -351,10 +503,10 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['edit_selisih'])) {
     if (!is_numeric($jumlah_diterima_baru) || $jumlah_diterima_baru < 0) {
         $error = "Jumlah diterima tidak valid.";
     } else {
-        $is_closing = isClosingTransaction($transaksi_id);
+        $is_closing = false;
         
         // PERBAIKAN: Enhanced query untuk edit selisih closing
-        $sql_transaksi = "SELECT kt.setoran_real, kt.kode_setoran,
+        $sql_transaksi = "SELECT kt.setoran_real, kt.kode_setoran, kt.tanggal_transaksi, kt.kode_cabang,
                                  -- Informasi closing jika ada
                                  pk.jumlah as jumlah_pemasukan_closing,
                                  pk.keterangan_transaksi as keterangan_closing,
@@ -376,16 +528,28 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['edit_selisih'])) {
         $data_transaksi = $stmt->fetch(PDO::FETCH_ASSOC);
 
         if ($data_transaksi) {
+            $borrowed_amount = getClosingBorrowedAmount(
+                $pdo,
+                $transaksi_id,
+                $data_transaksi['kode_setoran'] ?? '',
+                $data_transaksi['kode_cabang'] ?? '',
+                $data_transaksi['tanggal_transaksi'] ?? ''
+            );
+            $data_transaksi['total_closing_borrowed'] = $borrowed_amount;
+            $is_closing = isClosingTransaction($transaksi_id) || $borrowed_amount > 0;
+
             // PERBAIKAN: Kalkulasi selisih baru dengan mempertimbangkan gabungan closing
             $setoran_real = $data_transaksi['setoran_real'];
+            $borrowed_amount = max(0, (float)$data_transaksi['total_closing_borrowed']);
             
             // Jika ini transaksi closing yang meminjam/dipinjam, sesuaikan kalkulasi
-            if ($data_transaksi['total_closing_borrowed'] > 0) {
-                $expected_physical = $setoran_real - $data_transaksi['total_closing_borrowed'];
+            if ($is_closing && $borrowed_amount > 0) {
+                $expected_physical = calculateExpectedPhysicalAmount($setoran_real, $borrowed_amount);
                 $selisih_baru = $jumlah_diterima_baru - $expected_physical;
             } else {
                 $selisih_baru = $jumlah_diterima_baru - $setoran_real;
             }
+            $selisih_baru = normalizeSelisih($selisih_baru);
             
             $kode_setoran = $data_transaksi['kode_setoran'];
 
@@ -591,29 +755,40 @@ function updateSetoranKeuanganStatus($pdo, $kode_setoran, $kode_karyawan, $valid
             $setoran_status = 'Validasi Keuangan OK';
         }
 
-        // Calculate totals
-        if ($validation_columns_exist) {
-            if ($selisih_fisik_is_generated) {
-                $sql_sum = "SELECT SUM(COALESCE(jumlah_diterima_fisik, setoran_real)) as total_diterima, 
-                                  SUM(COALESCE(selisih_fisik, 0)) as total_selisih 
-                           FROM kasir_transactions WHERE kode_setoran = ?";
-                $stmt_sum = $pdo->prepare($sql_sum);
-                $stmt_sum->execute([$kode_setoran]);
-            } else {
-                $sql_sum = "SELECT SUM(COALESCE(jumlah_diterima_fisik, setoran_real)) as total_diterima, 
-                                  SUM(COALESCE(jumlah_diterima_fisik, setoran_real) - setoran_real) as total_selisih 
-                           FROM kasir_transactions WHERE kode_setoran = ?";
-                $stmt_sum = $pdo->prepare($sql_sum);
-                $stmt_sum->execute([$kode_setoran]);
-            }
-        } else {
-            $sql_sum = "SELECT SUM(setoran_real) as total_diterima, 0 as total_selisih 
-                       FROM kasir_transactions WHERE kode_setoran = ?";
-            $stmt_sum = $pdo->prepare($sql_sum);
-            $stmt_sum->execute([$kode_setoran]);
+        $stmt_sum = $pdo->prepare("SELECT kode_transaksi, kode_setoran, kode_cabang, tanggal_transaksi, setoran_real, jumlah_diterima_fisik
+                                   FROM kasir_transactions
+                                   WHERE kode_setoran = ?");
+        $stmt_sum->execute([$kode_setoran]);
+        $sum_rows = $stmt_sum->fetchAll(PDO::FETCH_ASSOC);
+
+        $total_diterima = 0.0;
+        $total_selisih = 0.0;
+
+        foreach ($sum_rows as $row) {
+            $diterima = isset($row['jumlah_diterima_fisik']) && $row['jumlah_diterima_fisik'] !== null
+                ? (float)$row['jumlah_diterima_fisik']
+                : (float)$row['setoran_real'];
+
+            $borrowed_amount = getClosingBorrowedAmount(
+                $pdo,
+                $row['kode_transaksi'] ?? '',
+                $row['kode_setoran'] ?? '',
+                $row['kode_cabang'] ?? '',
+                $row['tanggal_transaksi'] ?? ''
+            );
+
+            $expected_amount = (isClosingTransaction($row['kode_transaksi'] ?? '') || $borrowed_amount > 0)
+                ? calculateExpectedPhysicalAmount($row['setoran_real'] ?? 0, $borrowed_amount)
+                : (float)($row['setoran_real'] ?? 0);
+
+            $total_diterima += $diterima;
+            $total_selisih += normalizeSelisih($diterima - $expected_amount);
         }
-        
-        $sum_data = $stmt_sum->fetch(PDO::FETCH_ASSOC);
+
+        $sum_data = [
+            'total_diterima' => $total_diterima,
+            'total_selisih' => normalizeSelisih($total_selisih)
+        ];
 
         $sql_update_setoran = "UPDATE setoran_keuangan SET 
                               jumlah_diterima = ?, 
@@ -5875,6 +6050,22 @@ function showNotification(message, type = 'info', duration = 5000) {
             setTimeout(() => notification.remove(), 300);
         }
     }, duration);
+}
+
+const serverNotification = <?php
+    if (isset($message)) {
+        echo json_encode(['type' => 'success', 'message' => $message], JSON_UNESCAPED_UNICODE);
+    } elseif (isset($error)) {
+        echo json_encode(['type' => 'danger', 'message' => $error], JSON_UNESCAPED_UNICODE);
+    } else {
+        echo 'null';
+    }
+?>;
+
+if (serverNotification && serverNotification.message) {
+    document.addEventListener('DOMContentLoaded', function() {
+        showNotification(serverNotification.message, serverNotification.type, serverNotification.type === 'danger' ? 7000 : 6000);
+    });
 }
 
 // Close modals when clicking outside with closing transaction context
