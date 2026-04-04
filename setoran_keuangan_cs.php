@@ -130,18 +130,66 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['submit_setoran'])) {
             $total_setoran = 0;
             $transaksi_to_update = [];
             
+            // PERBAIKAN: Get branch information from the first transaction to preserve original branch
+            $original_branch_info = null;
+            $original_kasir_info = null;
+            
             // PERBAIKAN: Handle gabungan transactions dengan MINUS closing
             foreach ($selected_transaksi as $kode_transaksi) {
                 if (strpos($kode_transaksi, 'GABUNGAN_') === 0) {
                     // This is a combined transaction, get both regular and closing transactions
                     $base_code = str_replace('GABUNGAN_', '', $kode_transaksi);
                     
-                    // Get regular transaction
-                    $sql_regular = "SELECT setoran_real FROM kasir_transactions WHERE kode_transaksi = :kode_transaksi AND status = 'end proses'";
+                    // Get regular transaction with branch info and original kasir info
+                    $sql_regular = "
+                        SELECT 
+                            kt.setoran_real, 
+                            kt.kode_cabang, 
+                            kt.nama_cabang,
+                            -- Get original kasir info from serah terima if exists
+                            COALESCE(
+                                (SELECT st.kode_karyawan_pemberi 
+                                 FROM serah_terima_kasir st 
+                                 WHERE st.kode_transaksi_asal = kt.kode_transaksi 
+                                 AND st.status = 'completed' 
+                                 ORDER BY st.tanggal_serah_terima DESC 
+                                 LIMIT 1), 
+                                kt.kode_karyawan
+                            ) as kasir_asal_kode,
+                            COALESCE(
+                                (SELECT u.nama_karyawan 
+                                 FROM serah_terima_kasir st 
+                                 JOIN users u ON st.kode_karyawan_pemberi = u.kode_karyawan
+                                 WHERE st.kode_transaksi_asal = kt.kode_transaksi 
+                                 AND st.status = 'completed' 
+                                 ORDER BY st.tanggal_serah_terima DESC 
+                                 LIMIT 1), 
+                                (SELECT u2.nama_karyawan FROM users u2 WHERE u2.kode_karyawan = kt.kode_karyawan)
+                            ) as kasir_asal_nama
+                        FROM kasir_transactions kt 
+                        WHERE kt.kode_transaksi = :kode_transaksi
+                          AND kt.kode_karyawan = :kode_karyawan_owner
+                          AND kt.kode_cabang = :kode_cabang_owner
+                          AND kt.status = 'end proses'";
                     $stmt_regular = $pdo->prepare($sql_regular);
                     $stmt_regular->bindParam(':kode_transaksi', $base_code, PDO::PARAM_STR);
+                    $stmt_regular->bindParam(':kode_karyawan_owner', $kode_karyawan, PDO::PARAM_STR);
+                    $stmt_regular->bindParam(':kode_cabang_owner', $kode_cabang, PDO::PARAM_STR);
                     $stmt_regular->execute();
-                    $regular_setoran = $stmt_regular->fetchColumn() ?: 0;
+                    $regular_data = $stmt_regular->fetch(PDO::FETCH_ASSOC);
+                    $regular_setoran = $regular_data['setoran_real'] ?: 0;
+                    
+                    // PERBAIKAN: Store original branch info and kasir info from first transaction
+                    if ($original_branch_info === null && $regular_data) {
+                        $original_branch_info = [
+                            'kode_cabang' => $regular_data['kode_cabang'],
+                            'nama_cabang' => $regular_data['nama_cabang']
+                        ];
+                        $original_kasir_info = [
+                            'kode_karyawan' => $regular_data['kasir_asal_kode'],
+                            'nama_karyawan' => $regular_data['kasir_asal_nama']
+                        ];
+                    }
                     
                     // Get closing transaction
                     $sql_closing = "SELECT jumlah FROM pemasukan_kasir WHERE nomor_transaksi_closing = :kode_transaksi AND kode_karyawan = :kode_karyawan";
@@ -161,6 +209,28 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['submit_setoran'])) {
                     $sql_check = "
                         SELECT 
                             kt.setoran_real,
+                            kt.kode_cabang,
+                            kt.nama_cabang,
+                            -- Get original kasir info from serah terima if exists
+                            COALESCE(
+                                (SELECT st.kode_karyawan_pemberi 
+                                 FROM serah_terima_kasir st 
+                                 WHERE st.kode_transaksi_asal = kt.kode_transaksi 
+                                 AND st.status = 'completed' 
+                                 ORDER BY st.tanggal_serah_terima DESC 
+                                 LIMIT 1), 
+                                kt.kode_karyawan
+                            ) as kasir_asal_kode,
+                            COALESCE(
+                                (SELECT u.nama_karyawan 
+                                 FROM serah_terima_kasir st 
+                                 JOIN users u ON st.kode_karyawan_pemberi = u.kode_karyawan
+                                 WHERE st.kode_transaksi_asal = kt.kode_transaksi 
+                                 AND st.status = 'completed' 
+                                 ORDER BY st.tanggal_serah_terima DESC 
+                                 LIMIT 1), 
+                                (SELECT u2.nama_karyawan FROM users u2 WHERE u2.kode_karyawan = kt.kode_karyawan)
+                            ) as kasir_asal_nama,
                             CASE 
                                 WHEN EXISTS (
                                     SELECT 1 FROM pemasukan_kasir pk 
@@ -175,7 +245,9 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['submit_setoran'])) {
                                 AND pk.kode_karyawan = :kode_karyawan2
                             ), 0) as closing_amount
                         FROM kasir_transactions kt 
-                        WHERE kt.kode_transaksi = :kode_transaksi3";
+                        WHERE kt.kode_transaksi = :kode_transaksi3
+                          AND kt.kode_karyawan = :kode_karyawan_owner3
+                          AND kt.kode_cabang = :kode_cabang_owner3";
                     
                     $stmt_check = $pdo->prepare($sql_check);
                     $stmt_check->execute([
@@ -183,9 +255,23 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['submit_setoran'])) {
                         ':kode_karyawan' => $kode_karyawan,
                         ':kode_transaksi2' => $kode_transaksi,
                         ':kode_karyawan2' => $kode_karyawan,
-                        ':kode_transaksi3' => $kode_transaksi
+                        ':kode_transaksi3' => $kode_transaksi,
+                        ':kode_karyawan_owner3' => $kode_karyawan,
+                        ':kode_cabang_owner3' => $kode_cabang
                     ]);
                     $check_result = $stmt_check->fetch(PDO::FETCH_ASSOC);
+                    
+                    // PERBAIKAN: Store original branch info and kasir info from first transaction
+                    if ($original_branch_info === null && $check_result) {
+                        $original_branch_info = [
+                            'kode_cabang' => $check_result['kode_cabang'],
+                            'nama_cabang' => $check_result['nama_cabang']
+                        ];
+                        $original_kasir_info = [
+                            'kode_karyawan' => $check_result['kasir_asal_kode'],
+                            'nama_karyawan' => $check_result['kasir_asal_nama']
+                        ];
+                    }
                     
                     if ($check_result['jenis'] === 'CLOSING') {
                         // PERBAIKAN: Untuk closing yang standalone, minus dari 0 (pengambilan)
@@ -198,22 +284,31 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['submit_setoran'])) {
                 }
             }
 
+            // PERBAIKAN: Use original branch info from transactions, fallback to current user's branch
+            $setoran_kode_cabang = $original_branch_info['kode_cabang'] ?? $kode_cabang;
+            $setoran_nama_cabang = $original_branch_info['nama_cabang'] ?? $nama_cabang;
+            $kasir_asal_kode = $original_kasir_info['kode_karyawan'] ?? null;
+            $kasir_asal_nama = $original_kasir_info['nama_karyawan'] ?? null;
+            
             // Insert into setoran_keuangan with status 'Sedang Dibawa Kurir'
+            // PERBAIKAN: Add kasir_asal information for tracking original kasir
             $sql_setoran = "
                 INSERT INTO setoran_keuangan 
-                (kode_setoran, kode_karyawan, kode_cabang, nama_cabang, tanggal_setoran, jumlah_setoran, nama_pengantar, status, updated_by, created_at, updated_at)
-                VALUES (:kode_setoran, :kode_karyawan, :kode_cabang, :nama_cabang, :tanggal_setoran, :jumlah_setoran, :nama_pengantar, 'Sedang Dibawa Kurir', :updated_by, NOW(), NOW())";
+                (kode_setoran, kode_karyawan, kode_cabang, nama_cabang, tanggal_setoran, jumlah_setoran, nama_pengantar, status, updated_by, kasir_asal_kode, kasir_asal_nama, created_at, updated_at)
+                VALUES (:kode_setoran, :kode_karyawan, :kode_cabang, :nama_cabang, :tanggal_setoran, :jumlah_setoran, :nama_pengantar, 'Sedang Dibawa Kurir', :updated_by, :kasir_asal_kode, :kasir_asal_nama, NOW(), NOW())";
             
             $stmt_setoran = $pdo->prepare($sql_setoran);
             $stmt_setoran->bindParam(':kode_setoran', $kode_setoran, PDO::PARAM_STR);
             $stmt_setoran->bindParam(':kode_karyawan', $kode_karyawan, PDO::PARAM_STR);
-            $stmt_setoran->bindParam(':kode_cabang', $kode_cabang, PDO::PARAM_STR);
-            $stmt_setoran->bindParam(':nama_cabang', $nama_cabang, PDO::PARAM_STR);
+            $stmt_setoran->bindParam(':kode_cabang', $setoran_kode_cabang, PDO::PARAM_STR);
+            $stmt_setoran->bindParam(':nama_cabang', $setoran_nama_cabang, PDO::PARAM_STR);
             $tanggal_setoran = date('Y-m-d');
             $stmt_setoran->bindParam(':tanggal_setoran', $tanggal_setoran, PDO::PARAM_STR);
             $stmt_setoran->bindParam(':jumlah_setoran', $total_setoran, PDO::PARAM_STR);
             $stmt_setoran->bindParam(':nama_pengantar', $nama_pengantar, PDO::PARAM_STR);
             $stmt_setoran->bindParam(':updated_by', $kode_karyawan, PDO::PARAM_STR);
+            $stmt_setoran->bindParam(':kasir_asal_kode', $kasir_asal_kode, PDO::PARAM_STR);
+            $stmt_setoran->bindParam(':kasir_asal_nama', $kasir_asal_nama, PDO::PARAM_STR);
             $stmt_setoran->execute();
 
             // Update kasir_transactions with status 'Sedang Dibawa Kurir'
@@ -223,19 +318,15 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['submit_setoran'])) {
                     SET deposit_status = 'Sedang Dibawa Kurir', 
                         kode_setoran = :kode_setoran
                     WHERE kode_transaksi = :kode_transaksi 
-                    AND (kode_karyawan = :kode_karyawan 
-                         OR kode_transaksi IN (
-                             SELECT nomor_transaksi_closing 
-                             FROM pemasukan_kasir 
-                             WHERE kode_karyawan = :kode_karyawan2
-                         ))
+                    AND kode_karyawan = :kode_karyawan
+                    AND kode_cabang = :kode_cabang
                     AND status = 'end proses'";
                 
                 $stmt_update = $pdo->prepare($sql_update);
                 $stmt_update->bindParam(':kode_setoran', $kode_setoran, PDO::PARAM_STR);
                 $stmt_update->bindParam(':kode_transaksi', $kode_transaksi, PDO::PARAM_STR);
                 $stmt_update->bindParam(':kode_karyawan', $kode_karyawan, PDO::PARAM_STR);
-                $stmt_update->bindParam(':kode_karyawan2', $kode_karyawan, PDO::PARAM_STR);
+                $stmt_update->bindParam(':kode_cabang', $kode_cabang, PDO::PARAM_STR);
                 $stmt_update->execute();
             }
 
@@ -271,31 +362,43 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['kirim_ulang_transaksi'
             
             $total_setoran = 0;
             $success_count = 0;
-            
+            $original_branch_info = null;
+             
             // Process each returned transaction
             foreach ($selected_dikembalikan as $kode_transaksi) {
                 // Get transaction details
-                $sql_check = "SELECT setoran_real FROM kasir_transactions 
+                $sql_check = "SELECT setoran_real, kode_cabang, nama_cabang FROM kasir_transactions 
                              WHERE kode_transaksi = :kode_transaksi 
                              AND kode_karyawan = :kode_karyawan 
+                             AND kode_cabang = :kode_cabang
                              AND deposit_status = 'Dikembalikan ke CS'";
                 $stmt_check = $pdo->prepare($sql_check);
                 $stmt_check->bindParam(':kode_transaksi', $kode_transaksi, PDO::PARAM_STR);
                 $stmt_check->bindParam(':kode_karyawan', $kode_karyawan, PDO::PARAM_STR);
+                $stmt_check->bindParam(':kode_cabang', $kode_cabang, PDO::PARAM_STR);
                 $stmt_check->execute();
-                $setoran_real = $stmt_check->fetchColumn();
-                
+                $returned_data = $stmt_check->fetch(PDO::FETCH_ASSOC);
+                $setoran_real = $returned_data['setoran_real'] ?? 0;
+                 
                 if ($setoran_real) {
+                    if ($original_branch_info === null) {
+                        $original_branch_info = [
+                            'kode_cabang' => $returned_data['kode_cabang'] ?? $kode_cabang,
+                            'nama_cabang' => $returned_data['nama_cabang'] ?? $nama_cabang
+                        ];
+                    }
+
                     // Update transaction status back to "Sedang Dibawa Kurir"
                     $sql_update = "UPDATE kasir_transactions SET 
                                   deposit_status = 'Sedang Dibawa Kurir',
                                   kode_setoran = :kode_setoran,
                                   catatan_validasi = CONCAT(COALESCE(catatan_validasi, ''), '\n--- KIRIM ULANG ---\nDikirim ulang pada: ', NOW(), ' oleh: ', :kode_karyawan)
-                                  WHERE kode_transaksi = :kode_transaksi AND kode_karyawan = :kode_karyawan";
+                                  WHERE kode_transaksi = :kode_transaksi AND kode_karyawan = :kode_karyawan AND kode_cabang = :kode_cabang";
                     $stmt_update = $pdo->prepare($sql_update);
                     $stmt_update->bindParam(':kode_setoran', $kode_setoran, PDO::PARAM_STR);
                     $stmt_update->bindParam(':kode_karyawan', $kode_karyawan, PDO::PARAM_STR);
                     $stmt_update->bindParam(':kode_transaksi', $kode_transaksi, PDO::PARAM_STR);
+                    $stmt_update->bindParam(':kode_cabang', $kode_cabang, PDO::PARAM_STR);
                     
                     if ($stmt_update->execute()) {
                         $total_setoran += $setoran_real;
@@ -306,6 +409,8 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['kirim_ulang_transaksi'
             
             // Insert into setoran_keuangan table
             if ($success_count > 0) {
+                $setoran_kode_cabang = $original_branch_info['kode_cabang'] ?? $kode_cabang;
+                $setoran_nama_cabang = $original_branch_info['nama_cabang'] ?? $nama_cabang;
                 $sql_insert_setoran = "INSERT INTO setoran_keuangan 
                                       (kode_setoran, kode_karyawan, kode_cabang, nama_cabang, tanggal_setoran, jumlah_setoran, nama_pengantar, status, created_by, created_at) 
                                       VALUES (:kode_setoran, :kode_karyawan, :kode_cabang, :nama_cabang, NOW(), :jumlah_setoran, :nama_pengantar, 'Sedang Dibawa Kurir', :created_by, NOW())";
@@ -313,8 +418,8 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST' && isset($_POST['kirim_ulang_transaksi'
                 $stmt_insert_setoran->execute([
                     ':kode_setoran' => $kode_setoran,
                     ':kode_karyawan' => $kode_karyawan,
-                    ':kode_cabang' => $kode_cabang,
-                    ':nama_cabang' => $nama_cabang,
+                    ':kode_cabang' => $setoran_kode_cabang,
+                    ':nama_cabang' => $setoran_nama_cabang,
                     ':jumlah_setoran' => $total_setoran,
                     ':nama_pengantar' => $nama_pengantar,
                     ':created_by' => $kode_karyawan
@@ -430,6 +535,7 @@ $sql_transaksi = "
         
     FROM kasir_transactions kt
     WHERE kt.kode_karyawan = :kode_karyawan
+    AND kt.kode_cabang = :kode_cabang_aktif
     AND kt.status = 'end proses'
     AND (
         (kt.deposit_status IS NULL OR kt.deposit_status = '' OR kt.deposit_status = 'Belum Disetor')
@@ -457,6 +563,7 @@ $sql_transaksi = "
 
 $stmt_transaksi = $pdo->prepare($sql_transaksi);
 $stmt_transaksi->bindParam(':kode_karyawan', $kode_karyawan, PDO::PARAM_STR);
+$stmt_transaksi->bindParam(':kode_cabang_aktif', $kode_cabang, PDO::PARAM_STR);
 $stmt_transaksi->bindParam(':kode_karyawan_check', $kode_karyawan, PDO::PARAM_STR);
 $stmt_transaksi->bindParam(':kode_karyawan_closing', $kode_karyawan, PDO::PARAM_STR);
 $stmt_transaksi->bindParam(':kode_karyawan_total', $kode_karyawan, PDO::PARAM_STR);
@@ -506,10 +613,17 @@ $sql_transaksi_disetor = "
         kt.kode_setoran,
         sk.status as status_setoran, 
         sk.tanggal_setoran,
-        'REGULER' as jenis_transaksi
+        sk.kasir_asal_kode,
+        sk.kasir_asal_nama,
+        CASE 
+            WHEN sk.kasir_asal_kode IS NOT NULL AND sk.kasir_asal_kode != kt.kode_karyawan THEN 
+                CONCAT('REGULER (dari ', sk.kasir_asal_nama, ')')
+            ELSE 'REGULER'
+        END as jenis_transaksi
     FROM kasir_transactions kt
     LEFT JOIN setoran_keuangan sk ON kt.kode_setoran = sk.kode_setoran
     WHERE kt.kode_karyawan = :kode_karyawan
+    AND kt.kode_cabang = :kode_cabang
     AND kt.status = 'end proses'
     AND kt.deposit_status IN ('Sedang Dibawa Kurir', 'Diterima Staff Keuangan', 'Validasi Keuangan OK', 'Validasi Keuangan SELISIH', 'Sudah Disetor ke Bank')
     ORDER BY kt.tanggal_transaksi DESC
@@ -517,6 +631,7 @@ $sql_transaksi_disetor = "
 
 $stmt_transaksi_disetor = $pdo->prepare($sql_transaksi_disetor);
 $stmt_transaksi_disetor->bindParam(':kode_karyawan', $kode_karyawan, PDO::PARAM_STR);
+$stmt_transaksi_disetor->bindParam(':kode_cabang', $kode_cabang, PDO::PARAM_STR);
 $stmt_transaksi_disetor->execute();
 $transaksi_disetor_list = $stmt_transaksi_disetor->fetchAll(PDO::FETCH_ASSOC);
 
@@ -541,22 +656,16 @@ $sql_transaksi_dikembalikan = "
         END as jenis_transaksi
     FROM kasir_transactions kt
     LEFT JOIN setoran_keuangan sk ON kt.kode_setoran = sk.kode_setoran
-    WHERE (
-        kt.kode_karyawan = :kode_karyawan
-        OR kt.kode_transaksi IN (
-            SELECT nomor_transaksi_closing 
-            FROM pemasukan_kasir 
-            WHERE kode_karyawan = :kode_karyawan_pemasukan
-        )
-    )
+    WHERE kt.kode_karyawan = :kode_karyawan
+    AND kt.kode_cabang = :kode_cabang
     AND kt.status = 'end proses'
     AND kt.deposit_status = 'Dikembalikan ke CS'
     ORDER BY kt.validasi_at DESC";
 
 $stmt_transaksi_dikembalikan = $pdo->prepare($sql_transaksi_dikembalikan);
 $stmt_transaksi_dikembalikan->bindParam(':kode_karyawan', $kode_karyawan, PDO::PARAM_STR);
+$stmt_transaksi_dikembalikan->bindParam(':kode_cabang', $kode_cabang, PDO::PARAM_STR);
 $stmt_transaksi_dikembalikan->bindParam(':kode_karyawan_closing', $kode_karyawan, PDO::PARAM_STR);
-$stmt_transaksi_dikembalikan->bindParam(':kode_karyawan_pemasukan', $kode_karyawan, PDO::PARAM_STR);
 $stmt_transaksi_dikembalikan->execute();
 $transaksi_dikembalikan_list = $stmt_transaksi_dikembalikan->fetchAll(PDO::FETCH_ASSOC);
 
@@ -1348,53 +1457,6 @@ $total_siap_setor = array_sum(array_column($transaksi_list, 'jumlah_setoran'));
                     </table>
                 </div>
             </div>
-            
-            <?php if ($total_pages > 1): ?>
-            <!-- Pagination -->
-            <div style="margin-top: 20px; text-align: center;">
-                <div class="pagination-container">
-                    <?php if ($page > 1): ?>
-                        <a href="?page=<?php echo ($page - 1); ?>" class="btn btn-secondary" style="margin-right: 5px;">
-                            <i class="fas fa-chevron-left"></i> Sebelumnya
-                        </a>
-                    <?php endif; ?>
-                    
-                    <?php 
-                    $start = max(1, $page - 2);
-                    $end = min($total_pages, $page + 2);
-                    
-                    if ($start > 1): ?>
-                        <a href="?page=1" class="btn btn-secondary" style="margin: 0 2px;">1</a>
-                        <?php if ($start > 2): ?>
-                            <span style="margin: 0 10px;">...</span>
-                        <?php endif; ?>
-                    <?php endif; ?>
-                    
-                    <?php for ($i = $start; $i <= $end; $i++): ?>
-                        <a href="?page=<?php echo $i; ?>" class="btn <?php echo $i == $page ? 'btn-primary' : 'btn-secondary'; ?>" style="margin: 0 2px;">
-                            <?php echo $i; ?>
-                        </a>
-                    <?php endfor; ?>
-                    
-                    <?php if ($end < $total_pages): ?>
-                        <?php if ($end < $total_pages - 1): ?>
-                            <span style="margin: 0 10px;">...</span>
-                        <?php endif; ?>
-                        <a href="?page=<?php echo $total_pages; ?>" class="btn btn-secondary" style="margin: 0 2px;"><?php echo $total_pages; ?></a>
-                    <?php endif; ?>
-                    
-                    <?php if ($page < $total_pages): ?>
-                        <a href="?page=<?php echo ($page + 1); ?>" class="btn btn-secondary" style="margin-left: 5px;">
-                            Selanjutnya <i class="fas fa-chevron-right"></i>
-                        </a>
-                    <?php endif; ?>
-                </div>
-                <div style="margin-top: 10px; color: var(--text-muted); font-size: 12px;">
-                    Menampilkan <?php echo min(($page - 1) * $per_page + 1, $total_disetor); ?> - 
-                    <?php echo min($page * $per_page, $total_disetor); ?> dari <?php echo $total_disetor; ?> transaksi
-                </div>
-            </div>
-            <?php endif; ?>
             
             <?php else: ?>
             <div class="alert alert-info">

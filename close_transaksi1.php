@@ -6,6 +6,8 @@ error_reporting(E_ALL);
 
 date_default_timezone_set('Asia/Jakarta');
 
+include_once 'session_helper.php';
+
 // Enhanced session validation dengan user-friendly messaging
 if (!isset($_SESSION['kode_karyawan']) || !in_array($_SESSION['role'], ['kasir', 'admin', 'super_admin'])) {
     $_SESSION['redirect_message'] = "Silakan login terlebih dahulu untuk mengakses sistem.";
@@ -71,21 +73,11 @@ try {
     exit;
 }
 
-// Ambil kode cabang dan nama cabang dari sesi atau dari tabel users
-if (isset($_SESSION['kode_cabang']) && isset($_SESSION['nama_cabang'])) {
-    $kode_cabang = $_SESSION['kode_cabang'];
-    $nama_cabang = $_SESSION['nama_cabang'];
-} else {
-    $sql_cabang = "SELECT kode_cabang, nama_cabang FROM users WHERE kode_karyawan = :kode_karyawan LIMIT 1";
-    $stmt_cabang = $pdo->prepare($sql_cabang);
-    $stmt_cabang->bindParam(':kode_karyawan', $_SESSION['kode_karyawan'], PDO::PARAM_STR);
-    $stmt_cabang->execute();
-    $user_cabang = $stmt_cabang->fetch(PDO::FETCH_ASSOC);
-    $kode_cabang = $user_cabang['kode_cabang'] ?? 'Unknown';
-    $nama_cabang = $user_cabang['nama_cabang'] ?? 'Unknown Cabang';
-    $_SESSION['kode_cabang'] = $kode_cabang;
-    $_SESSION['nama_cabang'] = $nama_cabang;
-}
+// Ambil cabang aktif dari helper tervalidasi agar tidak memakai session/history yang stale.
+$branch_data = setupValidatedSession($pdo, $_SESSION['kode_karyawan']);
+$kode_cabang = $branch_data['kode_cabang'] ?? 'Unknown';
+$nama_cabang = $branch_data['nama_cabang'] ?? 'Unknown Cabang';
+logBranchData($_SESSION['kode_karyawan'], 'close_transaksi_access', $branch_data);
 
 // FIXED: Function to get kas awal configuration with LOCKED 500K
 function getKasAwalConfig($pdo, $kode_cabang) {
@@ -827,8 +819,19 @@ if ($_SERVER['REQUEST_METHOD'] == 'POST') {
                 throw new Exception("Data kasir dengan kode '$kas_besok_kasir' tidak ditemukan.");
             }
             
-            $kasir_kode_cabang = $kasir_info['kode_cabang'];
-            $kasir_nama_cabang = $kasir_info['nama_cabang'];
+            $target_branch = validateBranchBeforeTransaction(
+                $pdo,
+                $kas_besok_kasir,
+                $kasir_info['kode_cabang'] ?? '',
+                $kasir_info['nama_cabang'] ?? ''
+            );
+
+            if (!$target_branch['is_valid']) {
+                throw new Exception("Cabang kasir tujuan tidak valid untuk kasir {$kasir_info['nama_karyawan']}.");
+            }
+
+            $kasir_kode_cabang = $target_branch['kode_cabang'];
+            $kasir_nama_cabang = $target_branch['nama_cabang'];
             
             // ENHANCED: Log pergantian kasir untuk audit trail
             if ($is_kasir_change) {
